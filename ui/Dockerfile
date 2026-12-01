@@ -14,16 +14,21 @@ COPY . .
 RUN npm run build
 
 # =======================================================
-# Stage 2: Phục vụ ứng dụng qua Web Server Nginx Alpine
+# Stage 2: Phục vụ ứng dụng qua Nginx non-root (Unprivileged)
 # =======================================================
-FROM nginx:alpine
+FROM nginxinc/nginx-unprivileged:alpine
 
-# Sao chép thư mục dist đã biên dịch vào thư mục phục vụ web của Nginx
-COPY --from=builder /app/dist /usr/share/nginx/html
+# Sao chép thư mục dist đã biên dịch vào thư mục phục vụ web của Nginx (UID/GID 101 = nginx)
+COPY --chown=101:101 --from=builder /app/dist /usr/share/nginx/html
 
 # Sao chép cấu hình Nginx
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --chown=101:101 nginx.conf /etc/nginx/conf.d/default.conf
 
-EXPOSE 80
+USER 101
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8080/ >/dev/null || exit 1
 
 CMD ["nginx", "-g", "daemon off;"]

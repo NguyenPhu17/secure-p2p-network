@@ -120,6 +120,33 @@ jobs:
         working-directory: ./ui
         run: npm audit --omit=dev --audit-level=high
 
+      - name: Scan Source, Dependencies, Secrets & Dockerfile Config (Trivy)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln,misconfig,secret'
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+
+  # ========================================================
+  # JOB 2B: SAST Static Code Analysis (Semgrep)
+  # ========================================================
+  sast-semgrep:
+    name: SAST Code Scan (Semgrep)
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    container:
+      image: returntocorp/semgrep
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep SAST Scan
+        run: semgrep scan --config auto --metrics=off --exclude node_modules --exclude dist --exclude logs
+
   # ========================================================
   # JOB 3: Build Docker Images, Trivy CVE Scan & Push Registry
   # ========================================================

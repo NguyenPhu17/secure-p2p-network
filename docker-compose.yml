@@ -72,8 +72,8 @@ services:
     container_name: p2p-ui
     restart: unless-stopped
     ports:
-      - "80:80"
-      - "5173:80"
+      - "80:8080"
+      - "5173:8080"
     mem_limit: 128m
     cpus: 0.5
     logging: *default-logging
@@ -81,7 +81,7 @@ services:
       manager:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ >/dev/null || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 3
