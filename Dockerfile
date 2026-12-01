@@ -1,7 +1,7 @@
 # =======================================================
 # Stage 1: Biên dịch TypeScript -> dist/
 # =======================================================
-FROM node:22-alpine AS builder
+FROM node:25-alpine AS builder
 
 WORKDIR /app
 
@@ -19,7 +19,7 @@ RUN npm run build
 # =======================================================
 # Stage 2: Cài production dependencies
 # =======================================================
-FROM node:22-alpine AS prod-deps
+FROM node:25-alpine AS prod-deps
 
 WORKDIR /app
 COPY package*.json ./
@@ -28,7 +28,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 # =======================================================
 # Stage 3: Production runtime tối giản (non-root, bỏ npm/yarn/corepack)
 # =======================================================
-FROM node:22-alpine AS runner
+FROM node:25-alpine AS runner
 
 WORKDIR /app
 ENV NODE_ENV=production
