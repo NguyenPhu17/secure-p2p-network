@@ -216,8 +216,17 @@ export class UIBridge {
           return;
         }
 
-        // API Danh sách tài khoản: GET /api/auth/users
+        // API Danh sách tài khoản: GET /api/auth/users (Yêu cầu Bearer JWT)
         if (cleanPath === "/api/auth/users" && req.method === "GET") {
+          const authHeader = req.headers["authorization"] || "";
+          const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+          const authCheck = this.peerController.getUserService().verifyToken(token);
+          if (!token || !authCheck.valid) {
+            this.logger.warn("SECURITY", `[HTTP API] Từ chối GET /api/auth/users không có JWT hợp lệ: ${authCheck.error || "Thiếu token"}`);
+            res.writeHead(401, corsHeaders);
+            res.end(JSON.stringify({ success: false, error: "Yêu cầu Bearer JWT Token hợp lệ" }));
+            return;
+          }
           try {
             const users = await this.peerController.getUserService().listUsers();
             res.writeHead(200, corsHeaders);
@@ -294,12 +303,41 @@ export class UIBridge {
         resolve();
       });
 
-      this.wss.on("connection", async (ws: WebSocket) => {
+      this.wss.on("connection", async (ws: WebSocket, req: http.IncomingMessage) => {
+        // Xác thực JWT Token tại bước bắt tay WebSocket (chống kết nối giả mạo trực tiếp)
+        let wsToken = "";
+        try {
+          const parsedUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+          wsToken = parsedUrl.searchParams.get("token") || "";
+        } catch {}
+        if (!wsToken) {
+          const authHdr = req.headers["authorization"] || "";
+          if (authHdr.startsWith("Bearer ")) {
+            wsToken = authHdr.slice(7).trim();
+          }
+        }
+
+        const authCheck = this.peerController.getUserService().verifyToken(wsToken);
+        if (!wsToken || !authCheck.valid || !authCheck.user) {
+          this.logger.warn(
+            "SECURITY",
+            `🚫 [WS AUTH REJECTED] Từ chối kết nối WebSocket trái phép: ${authCheck.error || "Thiếu JWT Token"}`
+          );
+          this.sendToClient(ws, {
+            event: "ERROR_ALERT",
+            data: "Từ chối kết nối WebSocket: JWT Token không hợp lệ hoặc đã hết hạn."
+          });
+          ws.close(4001, "Unauthorized");
+          return;
+        }
+
+        (ws as any).authenticatedUsername = authCheck.user.username;
+        (ws as any).attachedUsername = authCheck.user.username;
         this.clients.add(ws);
-        this.logger.info("NETWORK", "React UI đã kết nối tới WebSocket Bridge.");
+        this.logger.info("NETWORK", `React UI (${authCheck.user.username}) đã kết nối WebSocket Bridge (JWT Verified).`);
 
         // Gửi trạng thái ban đầu đã ánh xạ theo tài khoản người dùng thực
-        const mapped = await this.getMappedPeers();
+        const mapped = await this.getMappedPeers(authCheck.user.username);
         this.sendToClient(ws, {
           event: "INITIAL_STATE",
           data: {
@@ -310,7 +348,7 @@ export class UIBridge {
             peers: mapped.peers,
             knownPeers: mapped.knownPeers,
             blockedPeers: this.peerController.getBlockedPeers(),
-            channelStatus: "Plaintext (Chưa mã hóa - DHT Pure P2P)",
+            channelStatus: this.peerController.getChannelStatus(),
             logs: this.logger.getRecentLogs()
           }
         });
@@ -389,36 +427,53 @@ export class UIBridge {
     });
   }
 
-  private readJsonBody(req: http.IncomingMessage): Promise<any> {
+  private readJsonBody(req: http.IncomingMessage, maxBytes = 65536): Promise<any> {
     return new Promise((resolve, reject) => {
       let body = "";
-      req.on("data", (chunk) => {
+      let size = 0;
+      let aborted = false;
+      req.on("data", (chunk: Buffer | string) => {
+        if (aborted) return;
+        size += Buffer.byteLength(chunk);
+        if (size > maxBytes) {
+          aborted = true;
+          reject(new Error("Payload vượt quá giới hạn cho phép"));
+          req.destroy();
+          return;
+        }
         body += chunk;
       });
       req.on("end", () => {
+        if (aborted) return;
         try {
           resolve(body ? JSON.parse(body) : {});
         } catch (e) {
           reject(new Error("Dữ liệu JSON không hợp lệ"));
         }
       });
-      req.on("error", reject);
+      req.on("error", (err) => {
+        if (!aborted) reject(err);
+      });
     });
   }
 
   private async handleUICommand(ws: WebSocket, cmd: any): Promise<void> {
+    const authUsername = (ws as any).authenticatedUsername as string | undefined;
+
     switch (cmd.action) {
       case "USER_HEARTBEAT": {
-        if (cmd.username) {
-          (ws as any).attachedUsername = cmd.username;
-          await this.peerController.getUserService().touchUserPresence(cmd.username);
+        const targetUser = authUsername || cmd.username;
+        if (targetUser) {
+          (ws as any).attachedUsername = targetUser;
+          await this.peerController.getUserService().touchUserPresence(targetUser);
         }
         break;
       }
 
       case "USER_LOGOUT": {
-        if (cmd.username) {
-          await this.peerController.getUserService().setUserOffline(cmd.username);
+        const targetUser = authUsername || cmd.username;
+        if (targetUser) {
+          await this.peerController.getUserService().setUserOffline(targetUser);
           const mapped = await this.getMappedPeers();
           this.broadcast({ event: "PEER_LIST_UPDATE", data: mapped.peers });
           this.broadcast({ event: "KNOWN_PEERS_UPDATE", data: mapped.knownPeers });
@@ -427,7 +482,7 @@ export class UIBridge {
       }
 
       case "GET_INITIAL_STATE": {
-        const currentUser = (ws as any).attachedUsername || this.activeUsername;
+        const currentUser = authUsername || (ws as any).attachedUsername || this.activeUsername;
         const mapped = await this.getMappedPeers(currentUser);
         this.sendToClient(ws, {
           event: "INITIAL_STATE",
@@ -439,7 +494,7 @@ export class UIBridge {
             peers: mapped.peers,
             knownPeers: mapped.knownPeers,
             blockedPeers: this.peerController.getBlockedPeers(),
-            channelStatus: "Plaintext (Chưa mã hóa - DHT Pure P2P)",
+            channelStatus: this.peerController.getChannelStatus(),
             logs: this.logger.getRecentLogs()
           }
         });

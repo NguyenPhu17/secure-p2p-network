@@ -10,6 +10,7 @@
     "manager": "tsx manager/index.ts",
     "peer": "tsx peer/index.ts",
     "test:dht:unit": "tsx tests/test-dht-unit.ts",
+    "test:e2ee": "tsx tests/test-e2ee-crypto.ts",
     "test:dht": "tsx tests/test-pure-p2p-dht.ts",
     "test:mesh": "tsx tests/test-mesh-relay-routing.ts",
     "test:persistence": "tsx tests/test-dht-persistence-mailbox.ts",

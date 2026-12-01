@@ -64,7 +64,12 @@ function filterAndMergeLogs(
   );
 }
 
-export function usePeerSocket(wsPort: number, currentUsername?: string) {
+export function usePeerSocket(
+  wsPort: number | null,
+  currentUsername?: string,
+  authToken?: string | null,
+  onUnauthorized?: () => void
+) {
   const [connected, setConnected] = useState(false);
   const [me, setMe] = useState<string>("");
   const [tcpPort, setTcpPort] = useState<number>(0);
@@ -75,43 +80,58 @@ export function usePeerSocket(wsPort: number, currentUsername?: string) {
   const [fileTransfers, setFileTransfers] = useState<Record<string, FileTransferProgress>>({});
   const [logs, setLogs] = useState<ProtocolLogEntry[]>([]);
   const [blockedPeers, setBlockedPeers] = useState<string[]>([]);
-  const [channelStatus, setChannelStatus] = useState<string>("Plaintext (Chưa mã hóa)");
+  const [channelStatus, setChannelStatus] = useState<string>("AES-256-GCM E2EE (X25519 + Ed25519)");
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  onUnauthorizedRef.current = onUnauthorized;
 
   useEffect(() => {
-    const wsHost = typeof window !== "undefined" && window.location.hostname ? window.location.hostname : "127.0.0.1";
-    let wsUrl = `ws://${wsHost}:${wsPort}`;
-
-    // Tự động nhận diện Reverse Proxy (Port 80, 443 hoặc HTTPS Tunnel):
-    if (typeof window !== "undefined") {
-      const isReverseProxy = window.location.protocol === "https:" || window.location.port === "80" || window.location.port === "";
-      if (isReverseProxy) {
-        const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        wsUrl = `${wsProto}//${window.location.host}/peer-ws/${wsPort}`;
-      }
+    if (!wsPort || !currentUsername || !authToken) {
+      setConnected(false);
+      return;
     }
 
-    const ws = new WebSocket(wsUrl);
-    socketRef.current = ws;
+    let isDisposed = false;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-    ws.onopen = () => {
-      setConnected(true);
-      setErrorAlert(null);
-      if (currentUsername) {
-        ws.send(JSON.stringify({ action: "USER_HEARTBEAT", username: currentUsername }));
+    const buildWsUrl = () => {
+      const wsHost = typeof window !== "undefined" && window.location.hostname ? window.location.hostname : "127.0.0.1";
+      let baseUrl = `ws://${wsHost}:${wsPort}`;
+
+      // Tự động nhận diện Reverse Proxy (Port 80, 443 hoặc HTTPS Tunnel):
+      if (typeof window !== "undefined") {
+        const isReverseProxy = window.location.protocol === "https:" || window.location.port === "80" || window.location.port === "";
+        if (isReverseProxy) {
+          const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+          baseUrl = `${wsProto}//${window.location.host}/peer-ws/${wsPort}`;
+        }
       }
+      return `${baseUrl}?token=${encodeURIComponent(authToken)}`;
     };
 
-    // Gửi Heartbeat định kỳ mỗi 3 giây để duy trì trạng thái Online thời gian thực
-    const heartbeatTimer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN && currentUsername) {
-        ws.send(JSON.stringify({ action: "USER_HEARTBEAT", username: currentUsername }));
-      }
-    }, 3000);
+    const connectSocket = () => {
+      if (isDisposed) return;
+      const ws = new WebSocket(buildWsUrl());
+      socketRef.current = ws;
 
-    ws.onmessage = (event) => {
+      ws.onopen = () => {
+        setConnected(true);
+        setErrorAlert(null);
+        if (currentUsername) {
+          ws.send(JSON.stringify({ action: "USER_HEARTBEAT", username: currentUsername }));
+        }
+        if (heartbeatTimer) clearInterval(heartbeatTimer);
+        heartbeatTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN && currentUsername) {
+            ws.send(JSON.stringify({ action: "USER_HEARTBEAT", username: currentUsername }));
+          }
+        }, 3000);
+      };
+
+      ws.onmessage = (event) => {
       try {
         const { event: evt, data } = JSON.parse(event.data);
 
@@ -272,24 +292,43 @@ export function usePeerSocket(wsPort: number, currentUsername?: string) {
       }
     };
 
-    ws.onclose = () => {
-      setConnected(false);
+      ws.onclose = (ev) => {
+        setConnected(false);
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+        }
+        if (ev.code === 4001) {
+          onUnauthorizedRef.current?.();
+          return;
+        }
+        if (!isDisposed) {
+          reconnectTimer = setTimeout(connectSocket, 1500);
+        }
+      };
+
+      ws.onerror = () => {
+        setConnected(false);
+      };
     };
 
-    ws.onerror = () => {
-      setConnected(false);
-    };
+    connectSocket();
 
     return () => {
-      clearInterval(heartbeatTimer);
-      if (currentUsername && ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(JSON.stringify({ action: "USER_LOGOUT", username: currentUsername }));
-        } catch {}
+      isDisposed = true;
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      const ws = socketRef.current;
+      if (ws) {
+        if (currentUsername && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ action: "USER_LOGOUT", username: currentUsername }));
+          } catch {}
+        }
+        ws.close();
       }
-      ws.close();
     };
-  }, [wsPort, currentUsername]);
+  }, [wsPort, currentUsername, authToken]);
 
   // Commands
   const sendChat = useCallback((receiver: string, body: string) => {

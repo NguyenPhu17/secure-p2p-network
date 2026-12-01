@@ -23,7 +23,8 @@ import {
   type VectorClockMap
 } from "../common/protocol.js";
 import { IChannel } from "../common/channel.js";
-import { PlainChannel } from "./channel/plain-channel.js";
+import { SecureChannel } from "./channel/secure-channel.js";
+import { signEd25519, deriveStaticX25519FromEd25519 } from "../common/checksum.js";
 import { MessageStore, MessageRecord } from "./db/message-store.js";
 import { UserService } from "./db/user-service.js";
 import { createDatabasePool } from "./db/connection.js";
@@ -61,6 +62,8 @@ export class PeerController {
   public readonly ip: string;
   public publicKey: string;
   private privateKey: string;
+  public x25519PublicKey: string;
+  private x25519PrivateKey: string;
   public nodeId: string;
   public readonly discoveryMode: "dht" | "registry" | "hybrid";
   public readonly bootstrapPeers: Array<{ ip: string; port: number }>;
@@ -74,7 +77,7 @@ export class PeerController {
   private logger: Logger;
   private store!: MessageStore;
   private userService: UserService;
-  private channel: IChannel;
+  private channel: SecureChannel;
   private fileSender: FileSender;
   private fileReceiver: FileReceiver;
   private dht: DhtNode;
@@ -145,7 +148,7 @@ export class PeerController {
     this.lamportClock = new LamportClock(0);
     this.vectorClock = new VectorClock({ [this.displayName]: 0 });
 
-    // Khởi tạo hoặc tải danh tính mật mã học (Ed25519 KeyPair & Node ID 160-bit SHA-1)
+    // Khởi tạo hoặc tải danh tính mật mã học (Ed25519 KeyPair, X25519 & Node ID 160-bit SHA-1)
     if (opts.publicKey && opts.privateKey) {
       this.publicKey = opts.publicKey;
       this.privateKey = opts.privateKey;
@@ -156,22 +159,53 @@ export class PeerController {
       this.privateKey = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
       this.nodeId = generateNodeIdFromPublicKey(this.publicKey);
     }
+    const derivedX25519 = deriveStaticX25519FromEd25519(this.privateKey);
+    this.x25519PublicKey = derivedX25519.publicKeyPem;
+    this.x25519PrivateKey = derivedX25519.privateKeyPem;
 
-    // Giai đoạn 1: Dùng PlainChannel
-    // TODO(SECURITY): Giai đoạn 2 thay thế bằng SecureChannel
-    this.channel = new PlainChannel(this.ip, this.tcpPort, this.logger);
+    // Giai đoạn 2: Kích hoạt kênh bảo mật E2EE phi tập trung (ECDH X25519 + Ed25519 + AES-256-GCM)
+    this.channel = new SecureChannel({
+      listenHost: this.ip,
+      listenPort: this.tcpPort,
+      logger: this.logger,
+      localName: this.displayName,
+      getIdentity: () => ({
+        publicKey: this.publicKey,
+        privateKey: this.privateKey,
+        nodeId: this.nodeId,
+        x25519PublicKey: this.x25519PublicKey,
+        x25519PrivateKey: this.x25519PrivateKey
+      }),
+      resolvePeerInfo: (peerName) => this.resolvePeerContact(peerName),
+      sendControlMessage: async (targetPeerName, message, preferredRelay) => {
+        const res = await this.sendMessageToPeer(targetPeerName, message, preferredRelay);
+        return res.success;
+      },
+      onPeerPublicKeyDiscovered: (peerName, pubKey, x25519Pub) => {
+        const cached = this.knownPeersCache.get(peerName);
+        if (cached) {
+          cached.publicKey = pubKey;
+          if (x25519Pub) cached.x25519PublicKey = x25519Pub;
+        }
+      }
+    });
 
-    // Khởi tạo File Transfer engine tích hợp Mesh Relay Routing
+    // Khởi tạo File Transfer engine tích hợp SHA-256, Chữ ký Ed25519 & Mesh Relay Routing
     this.fileSender = new FileSender(
       (target, msg, preferredRelay) => this.sendMessageToPeer(target, msg, preferredRelay),
       this.displayName,
-      this.logger
+      this.logger,
+      (data) => ({
+        signature: signEd25519(data, this.privateKey),
+        publicKey: this.publicKey
+      })
     );
     this.fileReceiver = new FileReceiver(
       (target, msg, preferredRelay) => this.sendMessageToPeer(target, msg, preferredRelay),
       this.displayName,
       this.logger,
-      opts.downloadDir
+      opts.downloadDir,
+      (peerName) => this.resolvePeerContact(peerName)?.publicKey
     );
 
     // Khởi tạo Kademlia DHT Node (persistentStore sẽ gắn trong start())
@@ -187,12 +221,14 @@ export class PeerController {
       bootstrapPeers: this.bootstrapPeers,
       partitionHealingIntervalMs: opts.partitionHealingIntervalMs
     });
+    this.dht.localInfo.x25519PublicKey = this.x25519PublicKey;
 
     // Lắng nghe sự kiện khám phá peer từ DHT
     this.dht.onPeerJoined((peer) => {
       if (!this.isSelfPeer(peer)) {
         // Nhận diện peer theo nodeId để tránh ghi đè khi 2 người cùng nhập --name Alice
         const peerKey = this.getPeerKey(peer);
+        const wasAlreadyOnline = this.onlinePeers.has(peerKey);
         const normIp = peer.ip.trim().toLowerCase();
         // Loại bỏ định danh cũ nếu trước đó từng dùng chung ip:tcpPort
         for (const [existingKey, existingPeer] of this.onlinePeers.entries()) {
@@ -204,14 +240,22 @@ export class PeerController {
             this.onlinePeers.delete(existingKey);
           }
         }
-        this.onlinePeers.set(peerKey, peer);
-        this.knownPeersCache.set(peer.displayName, peer);
-        if (peer.nodeId) this.knownPeersCache.set(peer.nodeId.toLowerCase(), peer);
+        if (!wasAlreadyOnline) {
+          this.channel.invalidateSession(peer.displayName);
+        }
+        const prevCached = this.knownPeersCache.get(peer.displayName);
+        const mergedPeer: PeerInfo = {
+          ...peer,
+          x25519PublicKey: peer.x25519PublicKey || prevCached?.x25519PublicKey
+        };
+        this.onlinePeers.set(peerKey, mergedPeer);
+        this.knownPeersCache.set(mergedPeer.displayName, mergedPeer);
+        if (mergedPeer.nodeId) this.knownPeersCache.set(mergedPeer.nodeId.toLowerCase(), mergedPeer);
         if (this.store) {
-          this.store.upsertPeer(peer).catch(() => {});
+          this.store.upsertPeer(mergedPeer).catch(() => {});
         }
         this.emitPeerLists().catch(() => {});
-        this.flushPendingMessages(peer.displayName).catch(() => {});
+        this.flushPendingMessages(mergedPeer.displayName).catch(() => {});
         // Tự động kéo tin nhắn offline từ Distributed Mailbox khi topology mạng mở rộng
         this.checkDistributedMailbox().catch(() => {});
       }
@@ -273,6 +317,12 @@ export class PeerController {
     return this.dht.localNodeId;
   }
 
+  public getChannelStatus(): string {
+    return this.channel.isSecure()
+      ? "AES-256-GCM E2EE (X25519 + Ed25519, Zero KDC)"
+      : "Plaintext (Chưa mã hóa - DHT Pure P2P)";
+  }
+
   public onUIEvent(listener: UIEventCallback): void {
     this.uiListeners.push(listener);
   }
@@ -315,11 +365,15 @@ export class PeerController {
     if (!this.opts.publicKey || !this.opts.privateKey) {
       const identity = await this.store.getOrGenerateIdentity(this.displayName);
       this.publicKey = identity.publicKey;
-      (this as any).privateKey = identity.privateKey;
+      this.privateKey = identity.privateKey;
+      const derived = deriveStaticX25519FromEd25519(identity.privateKey);
+      this.x25519PublicKey = derived.publicKeyPem;
+      this.x25519PrivateKey = derived.privateKeyPem;
       this.nodeId = identity.nodeId;
       (this.dht as any).localNodeId = identity.nodeId;
-      (this.dht as any).localInfo.nodeId = identity.nodeId;
-      (this.dht as any).localInfo.publicKey = identity.publicKey;
+      this.dht.localInfo.nodeId = identity.nodeId;
+      this.dht.localInfo.publicKey = identity.publicKey;
+      this.dht.localInfo.x25519PublicKey = this.x25519PublicKey;
     }
 
     // Nạp cache danh sách known peers từ DB
@@ -637,18 +691,32 @@ export class PeerController {
       message.vector_clock = this.vectorClock.tick(this.displayName);
     }
 
+    // Mã hóa đầu-cuối (E2EE AES-256-GCM + ECDH X25519) nếu là dữ liệu nghiệp vụ người dùng
+    let wireMessage: BaseMessage = message;
+    if (this.channel.shouldEncryptType(message.type)) {
+      const sealed = await this.channel.sealOutgoingMessage(targetPeerName, message);
+      if (!sealed) {
+        this.logger.warn(
+          "SECURITY",
+          `⚠️ [E2EE] Không thể thiết lập khóa phiên E2EE với '${targetPeerName}' cho [${message.type}].`
+        );
+        return { success: false };
+      }
+      wireMessage = sealed;
+    }
+
     // 1. KIỂM TRA ĐƯỜNG TRUYỀN TRỰC TIẾP (1-HOP DIRECT SOCKET)
     const isDirectBlocked = this.simulatedBlockedPeers.has(targetPeerName);
 
     if (!isDirectBlocked) {
       const peer = targetContact;
       if (peer) {
-        const sentDirect = await this.channel.sendMessage(peer.ip, peer.tcpPort, message);
+        const sentDirect = await this.channel.sendMessage(peer.ip, peer.tcpPort, wireMessage);
         if (sentDirect) {
           this.logger.info(
             "ROUTING",
-            `⚡ [DIRECT P2P] Gửi trực tiếp 1-chặng thành công tới '${targetPeerName}' (${peer.ip}:${peer.tcpPort})`,
-            { messageType: message.type, target: targetPeerName },
+            `⚡ [DIRECT P2P] Gửi trực tiếp 1-chặng thành công tới '${targetPeerName}' (${peer.ip}:${peer.tcpPort})${wireMessage.payload?.__e2ee ? " [AES-256-GCM E2EE]" : ""}`,
+            { messageType: message.type, target: targetPeerName, encrypted: Boolean(wireMessage.payload?.__e2ee) },
             { direction: "OUT", messageType: message.type, peer: targetPeerName }
           );
           return { success: true, route: [this.displayName, targetPeerName] };
@@ -696,7 +764,7 @@ export class PeerController {
         hopCount: 1,
         maxHops: 3,
         route: [this.displayName],
-        innerMessage: message
+        innerMessage: wireMessage
       };
 
       const relayEnvelope: BaseMessage<RelayForwardPayload> = {
@@ -800,10 +868,23 @@ export class PeerController {
       return;
     }
 
+    const isEncryptedInner = Boolean(innerMessage.payload && (innerMessage.payload as any).__e2ee);
+    const cipherSnippet =
+      isEncryptedInner && typeof (innerMessage.payload as any).ct === "string"
+        ? `${(innerMessage.payload as any).ct.slice(0, 36)}...`
+        : undefined;
+
     this.logger.info(
       "ROUTING",
-      `🔄 [RELAY FORWARD] Node '${this.displayName}' đóng vai trò ROUTER CHUYỂN TIẾP: Chuyển gói tin từ '${originSender}' ➔ '${finalReceiver}' (Chặng ${hopCount + 1}/${maxHops})`,
-      { relaySessionId, currentRoute: [...route, this.displayName] },
+      `🔄 [RELAY FORWARD] Node '${this.displayName}' đóng vai trò ROUTER CHUYỂN TIẾP ${isEncryptedInner ? "[E2EE CIPHERTEXT] " : ""}: '${originSender}' ➔ '${finalReceiver}' (Chặng ${hopCount + 1}/${maxHops})`,
+      {
+        relaySessionId,
+        currentRoute: [...route, this.displayName],
+        e2eeEncrypted: isEncryptedInner,
+        payloadVisibleToRelay: cipherSnippet
+          ? { alg: "AES-256-GCM", ciphertextPreview: cipherSnippet, note: "Node trung gian chỉ thấy bản mã, không giải mã được" }
+          : innerMessage.type
+      },
       { direction: "INTERNAL", messageType: "RELAY_FORWARD", peer: finalReceiver, traceId: innerMessage.message_id, actor: this.displayName }
     );
 
@@ -919,6 +1000,30 @@ export class PeerController {
       return;
     }
 
+    // 2a. Bắt tay trao đổi khóa phiên E2EE phi tập trung (ECDH X25519 + Ed25519)
+    if (msg.type === MessageType.KEY_EXCHANGE_INIT) {
+      await this.channel.handleKeyExchangeInit(msg, relayedBy);
+      return;
+    }
+    if (msg.type === MessageType.KEY_EXCHANGE_RESP) {
+      this.channel.handleKeyExchangeResp(msg);
+      return;
+    }
+
+    // 2a-bis. Đồng bộ lại khóa phiên E2EE nếu đối tác vừa restart mất session RAM
+    if (msg.type === MessageType.ERROR && msg.payload?.code === "E2EE_SESSION_RESET") {
+      this.channel.invalidateSession(msg.sender);
+      const retryMsgId = msg.payload?.message;
+      if (retryMsgId && this.store) {
+        const rec = await this.store.getMessage(retryMsgId);
+        if (rec && rec.direction === "out" && rec.status !== "delivered") {
+          this.logger.info("SECURITY", `🔄 [E2EE RESYNC] Thiết lập lại phiên mã hóa với '${msg.sender}' và gửi lại tin ${retryMsgId}...`);
+          await this.attemptSendMessage(rec);
+        }
+      }
+      return;
+    }
+
     // 2b. Nếu node trung gian báo chuyển tiếp thất bại (target vừa tắt trước khi DHT kịp đánh dấu offline) -> fallback Mailbox
     if (msg.type === MessageType.RELAY_ACK) {
       const ack = msg.payload as RelayAckPayload;
@@ -938,6 +1043,36 @@ export class PeerController {
       return;
     }
 
+    // 2c. Giải mã E2EE AES-256-GCM & kiểm chứng Anti-Replay cho gói tin nghiệp vụ
+    const wasE2ee = Boolean(msg.payload && (msg.payload as any).__e2ee);
+    if (this.channel.shouldEncryptType(msg.type)) {
+      const openRes = this.channel.openIncomingMessage(msg);
+      if (!openRes.valid) {
+        this.logger.error(
+          "SECURITY",
+          `🚫 [E2EE REJECTED] Từ chối [${msg.type}] từ '${msg.sender}': ${openRes.error}`,
+          { reason: openRes.reason, messageId: msg.message_id },
+          { direction: "IN", messageType: msg.type, peer: msg.sender, traceId: msg.message_id, actor: this.displayName }
+        );
+        if (openRes.reason === "UNKNOWN_SESSION") {
+          this.channel.invalidateSession(msg.sender);
+          const resetMsg: BaseMessage = {
+            type: MessageType.ERROR,
+            message_id: crypto.randomUUID(),
+            sender: this.displayName,
+            receiver: msg.sender,
+            seq: 0,
+            timestamp: Date.now(),
+            payload: { code: "E2EE_SESSION_RESET", message: msg.message_id },
+            nonce: null,
+            mac_or_signature: null
+          };
+          this.sendMessageToPeer(msg.sender, resetMsg, relayedBy).catch(() => {});
+        }
+        return;
+      }
+    }
+
     // Cập nhật Lamport Logical Clock & Vector Clock từ thông điệp nhận được
     if (msg.lamport_clock !== undefined && msg.lamport_clock !== null) {
       this.lamportClock.update(msg.lamport_clock);
@@ -948,7 +1083,7 @@ export class PeerController {
 
     this.logger.info(
       "PROTOCOL",
-      `Nhận [${msg.type}] từ peer '${msg.sender}' (seq: ${msg.seq}, Lamport: L${msg.lamport_clock ?? 0})${relayedBy ? ` [qua Relay: ${relayedBy}]` : ""}`,
+      `Nhận [${msg.type}] từ peer '${msg.sender}' (seq: ${msg.seq}, Lamport: L${msg.lamport_clock ?? 0})${wasE2ee ? " [E2EE Decrypted]" : ""}${relayedBy ? ` [qua Relay: ${relayedBy}]` : ""}`,
       msg.payload,
       { direction: "IN", messageType: msg.type, peer: msg.sender, traceId: msg.message_id, actor: this.displayName }
     );
@@ -1016,13 +1151,16 @@ export class PeerController {
 
       case MessageType.FILE_META: {
         const metaPayload = msg.payload;
-        this.fileReceiver.handleFileMeta(
+        const metaAccepted = this.fileReceiver.handleFileMeta(
           msg,
           (prog) => {
             this.emitUI("FILE_PROGRESS", prog);
           },
           relayedBy
         );
+        if (!metaAccepted) {
+          break;
+        }
 
         // Lưu thông tin file vào database
         await this.store.saveFileMeta({
@@ -1231,6 +1369,14 @@ export class PeerController {
       `📬 [DISTRIBUTED MAILBOX] Đang lưu tin nhắn offline (ID: ${record.message_id}) vào Distributed Mailbox của '${record.receiver}' trên DHT (Key: ${mailboxKey.substring(0, 10)}...)...`
     );
 
+    const recipientPeer = this.resolvePeerContact(record.receiver) || (await this.store.getPeer(record.receiver));
+    const sealedOffline = this.channel.sealOfflineMailbox(
+      record.receiver,
+      recipientPeer?.x25519PublicKey,
+      record.message_id,
+      record.body
+    );
+
     const mailboxItem: MailboxMessage = {
       message_id: record.message_id,
       sender: record.sender,
@@ -1238,10 +1384,10 @@ export class PeerController {
       timestamp: record.timestamp,
       lamport_clock: record.lamport_clock,
       vector_clock: record.vector_clock || undefined,
-      body: record.body,
+      body: sealedOffline.body,
       seq: record.seq,
-      nonce: record.nonce,
-      mac_or_signature: record.mac_or_signature
+      nonce: sealedOffline.nonce,
+      mac_or_signature: sealedOffline.mac_or_signature
     };
 
     const success = await this.dht.depositMailbox(mailboxKey, mailboxItem);
@@ -1288,6 +1434,16 @@ export class PeerController {
       let newCount = 0;
       const onlinePeers = this.getOnlinePeers();
       for (const msg of messages) {
+        const senderContact = this.resolvePeerContact(msg.sender) || (await this.store.getPeer(msg.sender));
+        const openedOffline = this.channel.openOfflineMailbox(msg, senderContact?.publicKey);
+        if (!openedOffline.valid) {
+          this.logger.error(
+            "SECURITY",
+            `🚫 [MAILBOX REJECTED] Tin nhắn offline ${msg.message_id} từ '${msg.sender}' thất bại xác thực bảo mật: ${openedOffline.error}`
+          );
+          continue;
+        }
+
         if (msg.lamport_clock !== undefined && msg.lamport_clock !== null) {
           this.lamportClock.update(msg.lamport_clock);
         } else {
@@ -1305,7 +1461,7 @@ export class PeerController {
           timestamp: msg.timestamp,
           lamport_clock: msg.lamport_clock || this.lamportClock.getClock(),
           vector_clock: msg.vector_clock || null,
-          body: msg.body,
+          body: openedOffline.body,
           status: "delivered",
           type: "chat",
           created_at: Date.now(),
@@ -1320,7 +1476,7 @@ export class PeerController {
           newCount++;
           this.logger.info(
             "PROTOCOL",
-            `📥 [MAILBOX RECEIVED] Nhận tin nhắn offline từ '${msg.sender}': "${msg.body}" (ID: ${msg.message_id})`
+            `📥 [MAILBOX RECEIVED] Nhận tin nhắn offline từ '${msg.sender}'${openedOffline.encrypted ? " [ECIES-AES256GCM Decrypted]" : ""}: "${openedOffline.body}" (ID: ${msg.message_id})`
           );
           this.emitUI("NEW_MESSAGE", record);
         }

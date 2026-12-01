@@ -189,6 +189,42 @@ async function autoRestoreExistingNodes(): Promise<void> {
 // Manager HTTP Gateway chạy ở port 4000 (tránh xung đột với Grafana ở port 3000)
 const httpPort = parseInt(process.env.MANAGER_PORT || "4000", 10);
 
+function extractBearerToken(req: http.IncomingMessage): string {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return "";
+  return authHeader.substring(7).trim();
+}
+
+function readJsonBodyWithLimit(req: http.IncomingMessage, maxBytes = 65536): Promise<any> {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    let size = 0;
+    let aborted = false;
+    req.on("data", (chunk: Buffer | string) => {
+      if (aborted) return;
+      size += Buffer.byteLength(chunk);
+      if (size > maxBytes) {
+        aborted = true;
+        reject(new Error("PAYLOAD_TOO_LARGE"));
+        req.destroy();
+        return;
+      }
+      body += chunk;
+    });
+    req.on("end", () => {
+      if (aborted) return;
+      try {
+        resolve(body ? JSON.parse(body) : {});
+      } catch {
+        reject(new Error("INVALID_JSON"));
+      }
+    });
+    req.on("error", (err) => {
+      if (!aborted) reject(err);
+    });
+  });
+}
+
 const httpServer = http.createServer(async (req, res) => {
   const reqStartedAt = Date.now();
   const reqIdHeader = req.headers["x-request-id"];
@@ -218,121 +254,115 @@ const httpServer = http.createServer(async (req, res) => {
 
   // 1. Đăng ký tài khoản mới và Tự động tạo Node P2P
   if (req.method === "POST" && pathname === "/api/auth/register") {
-    let body = "";
-    req.on("data", (chunk) => { body += chunk; });
-    req.on("end", async () => {
-      try {
-        const { username, password, displayName, nodePort } = JSON.parse(body || "{}");
-        const cleanActor = typeof username === "string" ? username.trim().toLowerCase() : "unknown";
-        const authRes = await userService.register(username, password, displayName, nodePort);
-        authAttemptsCounter.inc({ action: "register", status: authRes.success ? "success" : "failed" });
-        if (authRes.success && authRes.user) {
-          // Tự động khởi động Peer Node cho người dùng mới
-          spawnPeerNode(authRes.user.username, authRes.user.displayName, authRes.user.nodePort);
-          // Cho node 2500ms để khởi động, bind WebSocket port và kết nối DB
-          await new Promise((r) => setTimeout(r, 2500));
-        }
-        const statusCode = authRes.success ? 200 : 400;
-        const durationMs = Date.now() - reqStartedAt;
-        if (authRes.success) {
-          logger.info("AUTH", `Đăng ký tài khoản '${cleanActor}' thành công (UI:${authRes.user?.nodePort})`, undefined, {
-            traceId,
-            actor: cleanActor,
-            clientIp,
-            action: "POST /api/auth/register",
-            statusCode,
-            durationMs
-          });
-        } else {
-          logger.warn("SECURITY", `Đăng ký thất bại cho '${cleanActor}': ${authRes.error}`, undefined, {
-            traceId,
-            actor: cleanActor,
-            clientIp,
-            action: "POST /api/auth/register",
-            statusCode,
-            durationMs
-          });
-        }
-        res.writeHead(statusCode, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(authRes));
-      } catch (err: any) {
-        logger.error("HTTP", `Lỗi xử lý /api/auth/register: ${err.message}`, undefined, {
+    try {
+      const { username, password, displayName, nodePort } = await readJsonBodyWithLimit(req);
+      const cleanActor = typeof username === "string" ? username.trim().toLowerCase() : "unknown";
+      const authRes = await userService.register(username, password, displayName, nodePort);
+      authAttemptsCounter.inc({ action: "register", status: authRes.success ? "success" : "failed" });
+      if (authRes.success && authRes.user) {
+        // Tự động khởi động Peer Node cho người dùng mới
+        spawnPeerNode(authRes.user.username, authRes.user.displayName, authRes.user.nodePort);
+        // Cho node 2500ms để khởi động, bind WebSocket port và kết nối DB
+        await new Promise((r) => setTimeout(r, 2500));
+      }
+      const statusCode = authRes.success ? 200 : 400;
+      const durationMs = Date.now() - reqStartedAt;
+      if (authRes.success) {
+        logger.info("AUTH", `Đăng ký tài khoản '${cleanActor}' thành công (UI:${authRes.user?.nodePort})`, undefined, {
           traceId,
+          actor: cleanActor,
           clientIp,
           action: "POST /api/auth/register",
-          statusCode: 500,
-          durationMs: Date.now() - reqStartedAt
+          statusCode,
+          durationMs
         });
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ success: false, error: err.message }));
+      } else {
+        logger.warn("SECURITY", `Đăng ký thất bại cho '${cleanActor}': ${authRes.error}`, undefined, {
+          traceId,
+          actor: cleanActor,
+          clientIp,
+          action: "POST /api/auth/register",
+          statusCode,
+          durationMs
+        });
       }
-    });
+      res.writeHead(statusCode, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(authRes));
+    } catch (err: any) {
+      const statusCode = err.message === "PAYLOAD_TOO_LARGE" ? 413 : err.message === "INVALID_JSON" ? 400 : 500;
+      logger.error("HTTP", `Lỗi xử lý /api/auth/register: ${err.message}`, undefined, {
+        traceId,
+        clientIp,
+        action: "POST /api/auth/register",
+        statusCode,
+        durationMs: Date.now() - reqStartedAt
+      });
+      res.writeHead(statusCode, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: false, error: err.message }));
+    }
     return;
   }
 
   // 2. Đăng nhập tài khoản và Đảm bảo Node đang chạy
   if (req.method === "POST" && pathname === "/api/auth/login") {
-    let body = "";
-    req.on("data", (chunk) => { body += chunk; });
-    req.on("end", async () => {
-      try {
-        const { username, password } = JSON.parse(body || "{}");
-        const cleanActor = typeof username === "string" ? username.trim().toLowerCase() : "unknown";
-        const authRes = await userService.login(username, password);
-        const loginStatus = authRes.success ? "success" : authRes.lockedMinutes ? "locked" : "failed";
-        authAttemptsCounter.inc({ action: "login", status: loginStatus });
-        if (authRes.success && authRes.user) {
-          // Nếu Node chưa chạy (ví dụ vừa khởi động lại hệ thống), tự động bật lại
-          spawnPeerNode(authRes.user.username, authRes.user.displayName, authRes.user.nodePort);
-          await new Promise((r) => setTimeout(r, 2500));
-        }
-        const statusCode = authRes.success ? 200 : authRes.lockedMinutes ? 429 : 400;
-        const durationMs = Date.now() - reqStartedAt;
-        if (authRes.success) {
-          logger.info("AUTH", `Đăng nhập thành công cho '${cleanActor}'`, undefined, {
+    try {
+      const { username, password } = await readJsonBodyWithLimit(req);
+      const cleanActor = typeof username === "string" ? username.trim().toLowerCase() : "unknown";
+      const authRes = await userService.login(username, password);
+      const loginStatus = authRes.success ? "success" : authRes.lockedMinutes ? "locked" : "failed";
+      authAttemptsCounter.inc({ action: "login", status: loginStatus });
+      if (authRes.success && authRes.user) {
+        // Nếu Node chưa chạy (ví dụ vừa khởi động lại hệ thống), tự động bật lại
+        spawnPeerNode(authRes.user.username, authRes.user.displayName, authRes.user.nodePort);
+        await new Promise((r) => setTimeout(r, 2500));
+      }
+      const statusCode = authRes.success ? 200 : authRes.lockedMinutes ? 429 : 400;
+      const durationMs = Date.now() - reqStartedAt;
+      if (authRes.success) {
+        logger.info("AUTH", `Đăng nhập thành công cho '${cleanActor}'`, undefined, {
+          traceId,
+          actor: cleanActor,
+          clientIp,
+          action: "POST /api/auth/login",
+          statusCode,
+          durationMs
+        });
+      } else {
+        logger.warn(
+          "SECURITY",
+          `Đăng nhập thất bại (${loginStatus}) cho '${cleanActor}': ${authRes.error}`,
+          undefined,
+          {
             traceId,
             actor: cleanActor,
             clientIp,
             action: "POST /api/auth/login",
             statusCode,
             durationMs
-          });
-        } else {
-          logger.warn(
-            "SECURITY",
-            `Đăng nhập thất bại (${loginStatus}) cho '${cleanActor}': ${authRes.error}`,
-            undefined,
-            {
-              traceId,
-              actor: cleanActor,
-              clientIp,
-              action: "POST /api/auth/login",
-              statusCode,
-              durationMs
-            }
-          );
-        }
-        res.writeHead(statusCode, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(authRes));
-      } catch (err: any) {
-        logger.error("HTTP", `Lỗi xử lý /api/auth/login: ${err.message}`, undefined, {
-          traceId,
-          clientIp,
-          action: "POST /api/auth/login",
-          statusCode: 500,
-          durationMs: Date.now() - reqStartedAt
-        });
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ success: false, error: err.message }));
+          }
+        );
       }
-    });
+      res.writeHead(statusCode, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(authRes));
+    } catch (err: any) {
+      const statusCode = err.message === "PAYLOAD_TOO_LARGE" ? 413 : err.message === "INVALID_JSON" ? 400 : 500;
+      logger.error("HTTP", `Lỗi xử lý /api/auth/login: ${err.message}`, undefined, {
+        traceId,
+        clientIp,
+        action: "POST /api/auth/login",
+        statusCode,
+        durationMs: Date.now() - reqStartedAt
+      });
+      res.writeHead(statusCode, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: false, error: err.message }));
+    }
     return;
   }
 
   // 3. Xác thực JWT Token
   if (req.method === "GET" && pathname === "/api/auth/verify") {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    const token = extractBearerToken(req);
+    if (!token) {
       logger.warn("SECURITY", "Xác thực token thất bại: thiếu Bearer Token", undefined, {
         traceId,
         clientIp,
@@ -344,7 +374,6 @@ const httpServer = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ valid: false, error: "Thiếu Bearer Token" }));
       return;
     }
-    const token = authHeader.substring(7);
     const result = userService.verifyToken(token);
     const statusCode = result.valid ? 200 : 401;
     if (!result.valid) {
@@ -361,8 +390,22 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
 
-  // 4. Lấy danh sách người dùng
+  // 4. Lấy danh sách người dùng (Bắt buộc xác thực JWT Bearer Token)
   if (req.method === "GET" && pathname === "/api/auth/users") {
+    const token = extractBearerToken(req);
+    const authRes = userService.verifyToken(token);
+    if (!token || !authRes.valid) {
+      logger.warn("SECURITY", `Truy cập trái phép /api/auth/users: ${authRes.error || "Thiếu Bearer Token"}`, undefined, {
+        traceId,
+        clientIp,
+        action: "GET /api/auth/users",
+        statusCode: 401,
+        durationMs: Date.now() - reqStartedAt
+      });
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: false, error: "Yêu cầu Bearer JWT Token hợp lệ" }));
+      return;
+    }
     try {
       const users = await userService.listUsers();
       res.writeHead(200, { "Content-Type": "application/json" });

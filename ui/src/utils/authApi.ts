@@ -203,13 +203,15 @@ export async function apiVerifyToken(token: string, currentPort?: number): Promi
 }
 
 /**
- * Lấy danh sách tất cả người dùng đã đăng ký trong hệ thống
+ * Lấy danh sách tất cả người dùng đã đăng ký trong hệ thống (kèm Bearer JWT)
  */
-export async function apiGetUsers(currentPort?: number): Promise<AuthUser[]> {
+export async function apiGetUsers(currentPort?: number, token?: string): Promise<AuthUser[]> {
+  const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+
   // 1. Thử Central Auth Gateway trước
   try {
     const centralUrl = getCentralAuthUrl("/api/auth/users");
-    const res = await fetch(centralUrl);
+    const res = await fetch(centralUrl, { headers });
     const data = await res.json();
     if (Array.isArray(data)) return data;
     if (data.users && Array.isArray(data.users)) return data.users;
@@ -224,7 +226,7 @@ export async function apiGetUsers(currentPort?: number): Promise<AuthUser[]> {
   for (const port of portsToTry) {
     try {
       const url = getEndpointUrl(port, "/api/auth/users");
-      const res = await fetch(url);
+      const res = await fetch(url, { headers });
       const data = await res.json();
       if (Array.isArray(data)) return data;
       if (data.users && Array.isArray(data.users)) return data.users;

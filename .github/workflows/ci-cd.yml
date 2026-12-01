@@ -79,6 +79,9 @@ jobs:
       - name: Run Kademlia DHT Unit Tests
         run: npm run test:dht:unit
 
+      - name: Run E2EE Crypto, Anti-Replay & File Integrity Tests
+        run: npm run test:e2ee
+
       - name: Run Security Enhancements Tests (JWT, Brute-force, Password Policy)
         env:
           DB_HOST: 127.0.0.1

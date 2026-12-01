@@ -8,6 +8,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { IChannel } from "../../common/channel.js";
 import { BaseMessage, MessageType, FileMetaPayload, FileChunkPayload, PeerInfo } from "../../common/protocol.js";
 import { calculateChecksum, calculateFileChecksum } from "../../common/checksum.js";
@@ -43,17 +44,20 @@ export class FileSender {
 
   private channel?: IChannel;
   private messageSender?: SendMessageFunction;
+  private signMetaFn?: (data: string) => { signature: string; publicKey: string };
 
   constructor(
     channelOrSender: IChannel | SendMessageFunction,
     private myName: string,
-    private logger: Logger
+    private logger: Logger,
+    signMetaFn?: (data: string) => { signature: string; publicKey: string }
   ) {
     if (typeof channelOrSender === "function") {
       this.messageSender = channelOrSender;
     } else {
       this.channel = channelOrSender;
     }
+    this.signMetaFn = signMetaFn;
   }
 
   /**
@@ -95,9 +99,21 @@ export class FileSender {
       `Chuẩn bị gửi file '${fileName}' (${fileSize} bytes, ${totalChunks} chunks) tới '${targetPeerName}'`
     );
 
-    // 1. Tính hash toàn file theo stream (Tối ưu RAM)
-    // TODO(SECURITY): Thay bằng SHA-256 + Chữ ký số
+    // 1. Tính SHA-256 toàn file theo stream (Tối ưu RAM) + Ký số Ed25519
     const fileHash = await calculateFileChecksum(filePath);
+    const metaPayload: FileMetaPayload = {
+      file_id,
+      fileName,
+      fileSize,
+      chunkSize,
+      totalChunks,
+      fileHash
+    };
+    if (this.signMetaFn) {
+      const signed = this.signMetaFn(`${file_id}:${fileName}:${fileSize}:${fileHash}`);
+      metaPayload.fileSignature = signed.signature;
+      metaPayload.senderPublicKey = signed.publicKey;
+    }
 
     // 2. Gửi message FILE_META
     const metaMsg: BaseMessage<FileMetaPayload> = {
@@ -107,14 +123,7 @@ export class FileSender {
       receiver: targetPeerName,
       seq: 0,
       timestamp: Date.now(),
-      payload: {
-        file_id,
-        fileName,
-        fileSize,
-        chunkSize,
-        totalChunks,
-        fileHash
-      },
+      payload: metaPayload,
       nonce: null,
       mac_or_signature: null
     };

@@ -12,11 +12,23 @@ export const App: React.FC = () => {
   const searchParams = new URLSearchParams(window.location.search);
   const paramPort = searchParams.get("port") ? parseInt(searchParams.get("port")!, 10) : null;
 
-  // Khôi phục user từ sessionStorage (hoặc localStorage) nếu có
+  // Khôi phục user & JWT token từ sessionStorage (hoặc localStorage) nếu có
+  const [authToken, setAuthToken] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem("p2p_auth_token") || localStorage.getItem("p2p_auth_token");
+    } catch {
+      return null;
+    }
+  });
+
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => {
     try {
       const saved = sessionStorage.getItem("p2p_current_user") || localStorage.getItem("p2p_current_user");
-      return saved ? JSON.parse(saved) : null;
+      const token = sessionStorage.getItem("p2p_auth_token") || localStorage.getItem("p2p_auth_token");
+      if (saved && token) {
+        return JSON.parse(saved);
+      }
+      return null;
     } catch {
       return null;
     }
@@ -26,7 +38,8 @@ export const App: React.FC = () => {
     if (paramPort) return paramPort;
     try {
       const saved = sessionStorage.getItem("p2p_current_user") || localStorage.getItem("p2p_current_user");
-      if (saved) {
+      const token = sessionStorage.getItem("p2p_auth_token") || localStorage.getItem("p2p_auth_token");
+      if (saved && token) {
         const u: AuthUser = JSON.parse(saved);
         return u.nodePort;
       }
@@ -35,6 +48,17 @@ export const App: React.FC = () => {
   });
 
   const [isLogsOpen, setIsLogsOpen] = useState(true);
+
+  const handleLogout = () => {
+    sessionStorage.removeItem("p2p_current_user");
+    sessionStorage.removeItem("p2p_auth_token");
+    localStorage.removeItem("p2p_current_user");
+    localStorage.removeItem("p2p_auth_token");
+    setCurrentUser(null);
+    setAuthToken(null);
+    setWsPort(null);
+    window.history.replaceState({}, "", window.location.pathname);
+  };
 
   const {
     connected,
@@ -56,7 +80,7 @@ export const App: React.FC = () => {
     loadHistory,
     deleteHistory,
     toggleFirewallBlock
-  } = usePeerSocket(wsPort || 3001, currentUser?.username);
+  } = usePeerSocket(wsPort, currentUser?.username, authToken, handleLogout);
 
   // Kiểm tra tính hợp lệ của JWT Token khi tải ứng dụng
   useEffect(() => {
@@ -84,18 +108,9 @@ export const App: React.FC = () => {
     sessionStorage.setItem("p2p_current_user", JSON.stringify(user));
     if (token) {
       sessionStorage.setItem("p2p_auth_token", token);
+      setAuthToken(token);
     }
     // Giữ sạch đường dẫn URL, không đính kèm ?port=
-    window.history.replaceState({}, "", window.location.pathname);
-  };
-
-  const handleLogout = () => {
-    sessionStorage.removeItem("p2p_current_user");
-    sessionStorage.removeItem("p2p_auth_token");
-    localStorage.removeItem("p2p_current_user");
-    localStorage.removeItem("p2p_auth_token");
-    setCurrentUser(null);
-    setWsPort(null);
     window.history.replaceState({}, "", window.location.pathname);
   };
 

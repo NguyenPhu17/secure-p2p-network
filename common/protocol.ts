@@ -70,6 +70,7 @@ export interface PeerInfo {
   lastSeen?: number;
   nodeId?: string; // 160-bit hex ID trong không gian Kademlia DHT (SHA1(PublicKey))
   publicKey?: string; // Khóa công khai Ed25519 (PEM/SPKI) phục vụ định danh mật mã học
+  x25519PublicKey?: string; // Khóa công khai X25519 phục vụ mã hóa E2EE bất đồng bộ (Offline Mailbox)
   online?: boolean; // Trạng thái online/offline phục vụ hiển thị UI Sidebar
 }
 
@@ -134,7 +135,9 @@ export interface FileMetaPayload {
   fileSize: number;
   chunkSize: number;
   totalChunks: number;
-  fileHash: string; // Checksum toàn bộ file (TODO(SECURITY): Thay bằng SHA-256 + Chữ ký)
+  fileHash: string; // Mã băm toàn vẹn SHA-256 toàn bộ file
+  fileSignature?: string; // Chữ ký số Ed25519 trên metadata + SHA-256 fileHash
+  senderPublicKey?: string; // Khóa công khai Ed25519 của người gửi
 }
 
 export interface FileChunkPayload {
@@ -246,15 +249,19 @@ export interface RelayAckPayload {
 // -------------------------------------------------------------
 
 export interface KeyExchangeInitPayload {
-  ephemeralPublicKey: string; // Khóa công khai tạm thời X25519 (Base64/PEM)
+  ephemeralPublicKey: string; // Khóa công khai tạm thời X25519 (PEM/SPKI)
   signature: string;          // Ký bởi Ed25519 Private Key của người gửi để chống MITM
+  senderPublicKey?: string;   // Khóa công khai Ed25519 của người gửi
+  x25519PublicKey?: string;   // Khóa công khai X25519 tĩnh cho Offline Mailbox
   timestamp: number;
 }
 
 export interface KeyExchangeRespPayload {
   req_id: string;             // message_id của KEY_EXCHANGE_INIT
-  ephemeralPublicKey: string; // Khóa công khai tạm thời X25519 của người nhận
+  ephemeralPublicKey: string; // Khóa công khai tạm thời X25519 của người nhận (PEM/SPKI)
   signature: string;          // Ký bởi Ed25519 Private Key của người nhận để chống MITM
+  senderPublicKey?: string;   // Khóa công khai Ed25519 của người nhận
+  x25519PublicKey?: string;   // Khóa công khai X25519 tĩnh cho Offline Mailbox
   timestamp: number;
 }
 

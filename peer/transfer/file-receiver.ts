@@ -8,6 +8,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { IChannel } from "../../common/channel.js";
 import {
   BaseMessage,
@@ -17,7 +18,7 @@ import {
   FileAckPayload,
   PeerInfo
 } from "../../common/protocol.js";
-import { calculateChecksum, calculateFileChecksum } from "../../common/checksum.js";
+import { calculateChecksum, calculateFileChecksum, verifyEd25519 } from "../../common/checksum.js";
 import { Logger } from "../../common/logger.js";
 import { FileTransferProgress, SendMessageFunction } from "./file-sender.js";
 
@@ -40,18 +41,21 @@ export class FileReceiver {
   private downloadDir: string;
   private channel?: IChannel;
   private messageSender?: SendMessageFunction;
+  private resolvePublicKey?: (peerName: string) => string | undefined;
 
   constructor(
     channelOrSender: IChannel | SendMessageFunction,
     private myName: string,
     private logger: Logger,
-    customDownloadDir?: string
+    customDownloadDir?: string,
+    resolvePublicKey?: (peerName: string) => string | undefined
   ) {
     if (typeof channelOrSender === "function") {
       this.messageSender = channelOrSender;
     } else {
       this.channel = channelOrSender;
     }
+    this.resolvePublicKey = resolvePublicKey;
     this.downloadDir = customDownloadDir || path.resolve("downloads", this.myName);
     if (!fs.existsSync(this.downloadDir)) {
       fs.mkdirSync(this.downloadDir, { recursive: true });
@@ -59,21 +63,46 @@ export class FileReceiver {
   }
 
   /**
-   * Xử lý gói tin FILE_META từ peer gửi
+   * Xử lý gói tin FILE_META từ peer gửi (Kèm kiểm tra chữ ký Ed25519 & chống Path Traversal)
    */
   public handleFileMeta(
     msg: BaseMessage<FileMetaPayload>,
     onProgress?: (progress: FileTransferProgress) => void,
     relayedBy?: string
-  ): void {
+  ): boolean {
     const payload = msg.payload;
-    const tempPath = path.join(this.downloadDir, `${payload.file_id}.tmp`);
+    const safeFileName = path.basename(payload.fileName || "received_file");
+
+    if (payload.fileSignature) {
+      const knownKey = this.resolvePublicKey?.(msg.sender);
+      if (knownKey && payload.senderPublicKey && knownKey !== payload.senderPublicKey) {
+        this.logger.error("SECURITY", `[FILE_META] Khóa công khai Ed25519 của '${msg.sender}' không khớp danh bạ tin cậy. Từ chối nhận '${safeFileName}'.`);
+        return false;
+      }
+      const keyToVerify = knownKey || payload.senderPublicKey;
+      if (!keyToVerify) {
+        this.logger.warn("SECURITY", `[FILE_META] Thiếu Public Key để kiểm chứng chữ ký file '${safeFileName}' từ '${msg.sender}'.`);
+        return false;
+      }
+      const sigOk = verifyEd25519(
+        `${payload.file_id}:${payload.fileName}:${payload.fileSize}:${payload.fileHash}`,
+        payload.fileSignature,
+        keyToVerify
+      );
+      if (!sigOk) {
+        this.logger.error("SECURITY", `[FILE_META] Chữ ký số Ed25519 của '${safeFileName}' từ '${msg.sender}' KHÔNG HỢP LỆ. Đã chặn!`);
+        return false;
+      }
+      this.logger.info("SECURITY", `✅ [FILE INTEGRITY] Đã xác thực chữ ký Ed25519 & SHA-256 metadata cho '${safeFileName}'.`);
+    }
+
+    const tempPath = path.join(this.downloadDir, `${path.basename(payload.file_id)}.tmp`);
     const fd = fs.openSync(tempPath, "w");
 
     const transfer: IncomingTransfer = {
       file_id: payload.file_id,
       sender: msg.sender,
-      fileName: payload.fileName,
+      fileName: safeFileName,
       fileSize: payload.fileSize,
       chunkSize: payload.chunkSize,
       totalChunks: payload.totalChunks,
@@ -87,13 +116,13 @@ export class FileReceiver {
     this.activeTransfers.set(payload.file_id, transfer);
     this.logger.info(
       "NETWORK",
-      `Bắt đầu nhận file '${payload.fileName}' (${payload.fileSize} bytes, ${payload.totalChunks} chunks) từ '${msg.sender}'${relayedBy ? ` [qua Relay: ${relayedBy}]` : ""}`
+      `Bắt đầu nhận file '${safeFileName}' (${payload.fileSize} bytes, ${payload.totalChunks} chunks, SHA-256: ${payload.fileHash.slice(0, 12)}...) từ '${msg.sender}'${relayedBy ? ` [qua Relay: ${relayedBy}]` : ""}`
     );
 
     if (onProgress) {
       onProgress({
         file_id: payload.file_id,
-        fileName: payload.fileName,
+        fileName: safeFileName,
         fileSize: payload.fileSize,
         totalChunks: payload.totalChunks,
         transferredChunks: 0,
@@ -102,6 +131,7 @@ export class FileReceiver {
         status: "transferring"
       });
     }
+    return true;
   }
 
   /**
