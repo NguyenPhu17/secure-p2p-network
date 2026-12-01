@@ -159,9 +159,9 @@ export class PeerController {
       this.privateKey = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
       this.nodeId = generateNodeIdFromPublicKey(this.publicKey);
     }
-    const derivedX25519 = deriveStaticX25519FromEd25519(this.privateKey);
-    this.x25519PublicKey = derivedX25519.publicKeyPem;
-    this.x25519PrivateKey = derivedX25519.privateKeyPem;
+    const { publicKeyPem: staticXPub, privateKeyPem: staticXPriv } = deriveStaticX25519FromEd25519(this.privateKey);
+    this.x25519PublicKey = staticXPub;
+    this.x25519PrivateKey = staticXPriv;
 
     // Giai đoạn 2: Kích hoạt kênh bảo mật E2EE phi tập trung (ECDH X25519 + Ed25519 + AES-256-GCM)
     this.channel = new SecureChannel({
@@ -169,13 +169,16 @@ export class PeerController {
       listenPort: this.tcpPort,
       logger: this.logger,
       localName: this.displayName,
-      getIdentity: () => ({
-        publicKey: this.publicKey,
-        privateKey: this.privateKey,
-        nodeId: this.nodeId,
-        x25519PublicKey: this.x25519PublicKey,
-        x25519PrivateKey: this.x25519PrivateKey
-      }),
+      getIdentity: () => {
+        const currentPriv = this.x25519PrivateKey;
+        return {
+          publicKey: this.publicKey,
+          privateKey: this.privateKey,
+          nodeId: this.nodeId,
+          x25519PublicKey: this.x25519PublicKey,
+          x25519PrivateKey: currentPriv
+        };
+      },
       resolvePeerInfo: (peerName) => this.resolvePeerContact(peerName),
       sendControlMessage: async (targetPeerName, message, preferredRelay) => {
         const res = await this.sendMessageToPeer(targetPeerName, message, preferredRelay);

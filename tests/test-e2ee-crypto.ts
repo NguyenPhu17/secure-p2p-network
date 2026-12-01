@@ -27,13 +27,13 @@ function createTestIdentity(): PeerIdentityBundle {
   const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
   const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const nodeId = generateNodeIdFromPublicKey(pubPem);
-  const x25519 = deriveStaticX25519FromEd25519(privPem);
+  const { publicKeyPem: xPubPem, privateKeyPem: xPrivPem } = deriveStaticX25519FromEd25519(privPem);
   return {
     publicKey: pubPem,
     privateKey: privPem,
     nodeId,
-    x25519PublicKey: x25519.publicKeyPem,
-    x25519PrivateKey: x25519.privateKeyPem
+    x25519PublicKey: xPubPem,
+    x25519PrivateKey: xPrivPem
   };
 }
 

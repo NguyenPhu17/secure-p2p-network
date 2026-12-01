@@ -14,3 +14,10 @@ description = "Allow placeholder values inside .env.example"
 paths = [
   '''(^|/)\.env\.example$'''
 ]
+
+[[allowlists]]
+description = "Allow TypeScript member-access identifiers flagged as generic-api-key in commit 21b76d8"
+regexes = [
+  '''^(derivedX25519|x25519)\.privateKeyPem$''',
+  '''^this\.x25519PrivateKey$'''
+]
