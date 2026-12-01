@@ -18,6 +18,10 @@ RUN npm run build
 # =======================================================
 FROM nginxinc/nginx-unprivileged:alpine
 
+# Cập nhật toàn bộ gói Alpine mới nhất để vá các CVE đã có fix (brotli, curl, libxml2, musl, zlib...)
+USER root
+RUN apk upgrade --no-cache
+
 # Sao chép thư mục dist đã biên dịch vào thư mục phục vụ web của Nginx (UID/GID 101 = nginx)
 COPY --chown=101:101 --from=builder /app/dist /usr/share/nginx/html
 

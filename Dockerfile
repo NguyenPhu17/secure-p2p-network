@@ -33,8 +33,9 @@ FROM node:22-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 
-# Gỡ bỏ npm/npx/corepack/yarn không dùng ở runtime để thu gọn attack surface và loại bỏ CVE từ CLI
-RUN rm -rf /usr/local/lib/node_modules/npm \
+# Gỡ bỏ npm/npx/corepack/yarn không dùng ở runtime và cập nhật gói Alpine vá CVE
+RUN apk upgrade --no-cache && \
+    rm -rf /usr/local/lib/node_modules/npm \
            /usr/local/lib/node_modules/corepack \
            /usr/local/bin/npm \
            /usr/local/bin/npx \

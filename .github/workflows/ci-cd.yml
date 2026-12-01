@@ -145,7 +145,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run Semgrep SAST Scan
-        run: semgrep scan --config auto --metrics=off --exclude node_modules --exclude dist --exclude logs
+        run: semgrep scan --config auto --exclude node_modules --exclude dist --exclude logs
 
   # ========================================================
   # JOB 3: Build Docker Images, Trivy CVE Scan & Push Registry
